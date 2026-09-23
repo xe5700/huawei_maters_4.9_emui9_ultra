@@ -564,6 +564,103 @@ static const struct file_operations ufsdbg_dump_device_desc = {
 	.read = seq_read,
 };
 
+/*
+ * UFS Health Descriptor (JEDEC JESD220, descriptor IDN 0x09)
+ *
+ * 用于查看 UFS 闪存寿命与磨损：设备把「已使用寿命」按 10% 一档上报，
+ * 主控写入放大/擦写累积导致该值随使用增长。把手机当移动硬盘长期读写时，
+ * 这是判断闪存健康度的唯一可靠来源。
+ */
+static const char *ufsdbg_pre_eol_str(u8 v)
+{
+	switch (v) {
+	case 0x00: return "reserved";
+	case 0x01: return "normal (正常, <80% 寿命已用)";
+	case 0x02: return "warning (警告, >=80% 寿命已用)";
+	case 0x03: return "urgent (紧急, >=90% 寿命已用)";
+	default:   return "unknown";
+	}
+}
+
+static const char *ufsdbg_life_time_str(u8 v)
+{
+	switch (v) {
+	case 0x00: return "reserved";
+	case 0x01: return "0%%-10%% used";
+	case 0x02: return "10%%-20%% used";
+	case 0x03: return "20%%-30%% used";
+	case 0x04: return "30%%-40%% used";
+	case 0x05: return "40%%-50%% used";
+	case 0x06: return "50%%-60%% used";
+	case 0x07: return "60%%-70%% used";
+	case 0x08: return "70%%-80%% used";
+	case 0x09: return "80%%-90%% used";
+	case 0x0A: return "90%%-100%% used";
+	case 0x0B: return "exceeded 100%% used";
+	default:   return "unknown";
+	}
+}
+
+static int ufsdbg_dump_health_desc_show(struct seq_file *file, void *data)
+{
+	int err = 0;
+	int buff_len = QUERY_DESC_HEALTH_MAX_SIZE;
+	u8 desc_buf[QUERY_DESC_HEALTH_MAX_SIZE];
+	struct ufs_hba *hba = (struct ufs_hba *)file->private;
+
+	struct desc_field_offset health_desc_field_name[] = {
+		{"bLength", 0x00, BYTE},
+		{"bDescriptorType", 0x01, BYTE},
+		{"bPreEOLInfo", 0x02, BYTE},
+		{"bDeviceLifeTimeEstA", 0x03, BYTE},
+		{"bDeviceLifeTimeEstB", 0x04, BYTE},
+	};
+
+	pm_runtime_get_sync(hba->dev);
+	err = ufshcd_read_device_health_desc(hba, desc_buf, buff_len);
+	pm_runtime_put_sync(hba->dev);
+
+	if (!err) {
+		unsigned int i;
+		struct desc_field_offset *tmp;
+
+		for (i = 0; i < ARRAY_SIZE(health_desc_field_name); ++i) {
+			tmp = &health_desc_field_name[i];
+			if (tmp->width_byte == BYTE) {
+				seq_printf(file,
+					   "Health Descriptor[Byte offset 0x%x]: %s = 0x%x\n",
+					   tmp->offset, tmp->name,
+					   (u8) desc_buf[tmp->offset]);
+			}
+		}
+
+		/* 人类可读解码：这两项才是判断闪存寿命的关键 */
+		seq_printf(file, "\n");
+		seq_printf(file, "PreEOLInfo (磨损告警等级) = 0x%x -> %s\n",
+			   desc_buf[0x02], ufsdbg_pre_eol_str(desc_buf[0x02]));
+		seq_printf(file, "DeviceLifeTimeEstA (SLC 区已使用寿命) = 0x%x -> %s\n",
+			   desc_buf[0x03], ufsdbg_life_time_str(desc_buf[0x03]));
+		seq_printf(file, "DeviceLifeTimeEstB (MLC/TLC 区已使用寿命) = 0x%x -> %s\n",
+			   desc_buf[0x04], ufsdbg_life_time_str(desc_buf[0x04]));
+	} else {
+		seq_printf(file,
+			   "Reading Health Descriptor failed. err = %d\n", err);
+	}
+
+	return err;
+}
+
+static int ufsdbg_dump_health_desc_open(struct inode *inode, struct file *file)
+{
+	return single_open(file,
+			   ufsdbg_dump_health_desc_show, inode->i_private);
+}
+
+static const struct file_operations ufsdbg_dump_health_desc = {
+	.open = ufsdbg_dump_health_desc_open,
+	.read = seq_read,
+};
+
 static int ufsdbg_power_mode_show(struct seq_file *file, void *data)
 {
 	struct ufs_hba *hba = (struct ufs_hba *)file->private;
@@ -1230,6 +1327,16 @@ void ufsdbg_add_debugfs(struct ufs_hba *hba)
 	if (!hba->debugfs_files.dump_dev_desc) {
 		dev_err(hba->dev,
 			"%s:  NULL dump_device_desc file, exiting", __func__);
+		goto err;
+	}
+
+	hba->debugfs_files.dump_health_desc =
+	    debugfs_create_file("dump_health_desc", S_IRUSR,
+				hba->debugfs_files.debugfs_root, hba,
+				&ufsdbg_dump_health_desc);
+	if (!hba->debugfs_files.dump_health_desc) {
+		dev_err(hba->dev,
+			"%s:  NULL dump_health_desc file, exiting", __func__);
 		goto err;
 	}
 
