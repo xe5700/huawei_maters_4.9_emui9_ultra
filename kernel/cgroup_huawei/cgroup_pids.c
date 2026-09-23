@@ -894,5 +894,21 @@ struct cgroup_subsys pids_cgrp_subsys = {
 	.fork = pids_fork,
 	.exit = pids_exit,
 	.legacy_cftypes = files,
+	/*
+	 * Droidspaces/LXC 适配：补充 dfl_cftypes，使本 pids 控制器出现在
+	 * cgroup v2 (unified/default) 层级的 cgroup.controllers 中。
+	 *
+	 * 原实现只设 legacy_cftypes，cgroup_apply_control_enable() 会因
+	 * !ss->dfl_cftypes 把本子系统加入 cgrp_dfl_inhibit_ss_mask
+	 * (kernel/cgroup.c:5812)，导致 cgroup_control() 将其从 v2 可见掩码中剔除
+	 * (kernel/cgroup.c:387)，于是容器运行时读 cgroup.controllers 看不到 pids，
+	 * --pids-limit 静默失效。
+	 *
+	 * dfl_cftypes 与 legacy_cftypes 指向同一数组时，内核走
+	 * cgroup_add_cftypes() 同时注册两个层级 (kernel/cgroup.c:5815)，
+	 * 与上游标准 kernel/cgroup_pids.c 的做法一致；v1 层级行为完全不变
+	 * （EMUI init 对 pids.group_limit 等的权限设置不受影响）。
+	 */
+	.dfl_cftypes = files,
 	.early_init = 0,
 };
