@@ -237,3 +237,51 @@ git checkout cve-backport -- arch/arm64/configs/merge_kirin970_defconfig
 | `cve-backport` | main + 129 个 CVE 修复（真机验证通过） |
 | `droidspaces` | cve-backport + Droidspaces 内核适配（本分支） |
 | `full-backport-512` | 早期全量回移存档（383 提交，未筛选） |
+
+---
+
+## 9. ⚠️ 事故记录：开 MEMCG 导致真机无法启动（2026-09-24）
+
+### 现象
+
+按 §2 配置构建并刷入（镜像构建号 `#9`，00:55:47）后**手机无法启动**，
+且既不在 ADB 也不在 fastboot 中枚举。回退到仅含 CVE 修复的 `#6`（00:21:16）可恢复。
+
+### 根因：`CONFIG_MEMCG` 与华为私有特性互斥
+
+对比两版**内嵌配置**（`scripts/extract-ikconfig` 从内核中提取）发现关键差异 ——
+不只是新增项，还有**一项被静默关闭**：
+
+```
+< CONFIG_TASK_PROTECT_LRU=y      # #6 有
+> (缺失)                          # #9 没了
+```
+
+而 `fs/proc/Kconfig:46`：
+
+```c
+config TASK_PROTECT_LRU
+	bool "protect lru of a process"
+	depends on !TRANSPARENT_HUGEPAGE && !HUGETLB_PAGE && !MEMCG && (ARM64 || X86_64)
+```
+
+**`TASK_PROTECT_LRU` 明确要求 `!MEMCG`**。而 Droidspaces 的必配清单要求 `CONFIG_MEMCG=y`，
+两者**设计上互斥**，开启 MEMCG 就必然静默关掉华为这个特性。
+
+该特性影响面很大（82 处引用），且**改动内核数据结构布局**：
+
+- `include/linux/page-flags-layout.h:83` —— 占用页标志位 **2 个 bit**（`PROTECT_LRU_WIDTH 2`）
+- `include/linux/mm_types.h:542` —— 给 `struct page` 增加 `int protect` 字段
+- `kernel/fork.c`、`kernel/sysctl.c`、`kernel/cgroup_workingset.c`、`include/linux/list_lru.h` 等
+
+即：这不是「少一个可选功能」，而是**改变了页标志位与 `struct page` 的布局**，
+且华为的内存管理代码路径依赖它。
+
+### 结论与后续做法
+
+1. **`CONFIG_MEMCG` 在本机不可开**。Droidspaces 的 `--memory` 限制因此无法提供
+   （与 §3.2 的 `--cpus` 同属"资源限制不可用"）。
+2. 若仍要尝试 Droidspaces，必须**增量推进**：每次只加一组配置、刷机验证能启动，再继续。
+   绝不可一次性套用上游文档的完整必配清单。
+3. **UFS 健康信息功能与 Droidspaces 无关**，已拆到独立分支 `safe-ufs`
+   （配置与 `#6` 逐行相同，仅增加 UFS 节点），可单独使用。
